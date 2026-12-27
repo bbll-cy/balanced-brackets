@@ -15,6 +15,12 @@
 // never recursion): an opener is pushed, a closer must match the top of the
 // stack or the line fails at once, and the stack must be empty at the LF.
 // A failed line is still scanned to its LF so the next line starts right.
+//
+// The hot loop dispatches on a precomputed byte->action table instead of
+// chained comparisons: most bytes in real input are neither brackets nor LF,
+// and a single table load classifies them. The stack stores the *expected
+// closer* for each opener, so a closer is checked with one direct compare
+// against the byte itself — no second lookup and no per-byte ternary chain.
 import { readFileSync, writeFileSync, readdirSync } from "node:fs";
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
@@ -30,22 +36,34 @@ let ok = true;
 const out = [];
 let lineStart = 0;
 
+// Byte -> action: 0 = ignore, 1 = opener, 2 = closer, 3 = LF (line end).
+// Built once at startup; one table load classifies every byte, including LF,
+// so the loop has a single dispatch instead of a compare plus a lookup.
+const ACT = new Uint8Array(256);
+ACT[40] = 1; ACT[91] = 1; ACT[123] = 1;   // ( [ {
+ACT[41] = 2; ACT[93] = 2; ACT[125] = 2;   // ) ] }
+ACT[10] = 3;                               // LF
+// Opener -> the closer it expects, so the stack holds closers, not openers.
+const CLOSER = new Uint8Array(256);
+CLOSER[40] = 41; CLOSER[91] = 93; CLOSER[123] = 125;
+const TRUE = "true\n";
+const FALSE = "false\n";
+
 for (let i = 0; i < buf.length; i++) {
   const b = buf[i];
-  if (b === 10) {
+  const a = ACT[b];
+  if (a === 3) {
     // LF ends the line.
-    out.push(ok && depth === 0 ? "true\n" : "false\n");
+    out.push(ok && depth === 0 ? TRUE : FALSE);
     depth = 0;
     ok = true;
     lineStart = i + 1;
   } else if (ok) {
-    if (b === 40 || b === 91 || b === 123) {
-      // ( [ {
-      stack[depth++] = b;
-    } else if (b === 41 || b === 93 || b === 125) {
-      // ) ] } — must match the most recent opener.
-      const need = b === 41 ? 40 : b === 93 ? 91 : 123;
-      if (depth === 0 || stack[depth - 1] !== need) {
+    if (a === 1) {
+      stack[depth++] = CLOSER[b];
+    } else if (a === 2) {
+      // Must match the closer the most recent opener expects.
+      if (depth === 0 || stack[depth - 1] !== b) {
         ok = false;
       } else {
         depth--;
@@ -55,7 +73,7 @@ for (let i = 0; i < buf.length; i++) {
 }
 // A file not ending in LF has one last partial line.
 if (lineStart < buf.length) {
-  out.push(ok && depth === 0 ? "true\n" : "false\n");
+  out.push(ok && depth === 0 ? TRUE : FALSE);
 }
 
 writeFileSync(`${outputDir}/${id}.out`, out.join(""));
